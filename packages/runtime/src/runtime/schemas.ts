@@ -144,6 +144,7 @@ const FLUE_EVENT_TYPES = [
 	'thinking_delta',
 	'thinking_end',
 	'tool_start',
+	'tool_call_pending',
 	'tool_call',
 	'turn',
 	'task_start',
@@ -209,6 +210,14 @@ const FlueEventSchema = v.union([
 		toolName: v.string(),
 		toolCallId: v.string(),
 		args: v.optional(v.unknown()),
+	}),
+	flueEvent({
+		type: v.literal('tool_call_pending'),
+		toolName: v.string(),
+		toolCallId: v.string(),
+		args: v.unknown(),
+		status: v.literal('pending'),
+		kind: v.picklist(['client', 'deferred']),
 	}),
 	flueEvent({
 		type: v.literal('tool_call'),

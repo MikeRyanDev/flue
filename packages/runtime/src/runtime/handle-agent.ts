@@ -2,7 +2,7 @@
 
 import type { FlueContextInternal } from '../client.ts';
 import { InvalidRequestError, parseJsonBody, RunEventTooLargeError, RunStoreUnavailableError, toHttpResponse, toPublicError } from '../errors.ts';
-import type { AttachedAgentEvent, AttachedAgentEventCallback, CreatedAgent, DirectAgentPayload, DirectAgentToolDeclaration, DispatchReceipt, FlueEvent, FlueEventCallback } from '../types.ts';
+import type { AttachedAgentEvent, AttachedAgentEventCallback, CreatedAgent, DirectAgentPayload, DirectAgentToolDeclaration, DirectAgentToolResultPayload, DispatchReceipt, FlueEvent, FlueEventCallback } from '../types.ts';
 import type { DispatchInput, DispatchProcessor } from './dispatch-queue.ts';
 import { streamActiveRunEvents } from './handle-run-routes.ts';
 import { generateWorkflowRunId } from './ids.ts';
@@ -114,21 +114,30 @@ function isDirectRequestSession(value: unknown): value is DirectRequestSession {
 }
 
 function parseDirectAgentPayload(payload: unknown): DirectAgentPayload {
-	const expected = 'Direct agent requests must use JSON object body { "message": string, "session"?: string, "tools"?: DirectAgentToolDeclaration[] }.';
+	const expected = 'Direct agent requests must use JSON object body { "message": string, "session"?: string, "tools"?: DirectAgentToolDeclaration[] } or { "toolResult": { "toolCallId": string, "name": string, ... }, "session"?: string, "tools"?: DirectAgentToolDeclaration[] }.';
 	if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
 		throw new InvalidRequestError({ reason: expected });
 	}
-	const value = payload as { message?: unknown; session?: unknown; tools?: unknown };
-	if (typeof value.message !== 'string') {
+	const value = payload as { message?: unknown; session?: unknown; tools?: unknown; toolResult?: unknown };
+	const hasMessage = value.message !== undefined;
+	const hasToolResult = value.toolResult !== undefined;
+	if (hasMessage === hasToolResult) {
 		throw new InvalidRequestError({ reason: expected });
 	}
 	if (value.session !== undefined && (typeof value.session !== 'string' || value.session.trim() === '')) {
 		throw new InvalidRequestError({ reason: 'Direct agent request "session" must be a non-empty string when provided.' });
 	}
 	const tools = parseDirectAgentTools(value.tools);
+	if (hasMessage) {
+		if (typeof value.message !== 'string') throw new InvalidRequestError({ reason: expected });
+		return tools === undefined
+			? { message: value.message, session: value.session }
+			: { message: value.message, session: value.session, tools };
+	}
+	const toolResult = parseDirectAgentToolResult(value.toolResult);
 	return tools === undefined
-		? { message: value.message, session: value.session }
-		: { message: value.message, session: value.session, tools };
+		? { session: value.session, toolResult }
+		: { session: value.session, tools, toolResult };
 }
 
 function parseDirectAgentTools(rawTools: unknown): DirectAgentToolDeclaration[] | undefined {
@@ -159,6 +168,55 @@ function parseDirectAgentTools(rawTools: unknown): DirectAgentToolDeclaration[] 
 			parameters: tool.parameters as Record<string, unknown>,
 			kind: tool.kind as DirectAgentToolDeclaration['kind'],
 		};
+	});
+}
+
+function parseDirectAgentToolResult(rawToolResult: unknown): DirectAgentToolResultPayload {
+	if (!rawToolResult || typeof rawToolResult !== 'object' || Array.isArray(rawToolResult)) {
+		throw new InvalidRequestError({ reason: 'Direct agent request "toolResult" must be an object when provided.' });
+	}
+	const toolResult = rawToolResult as Record<string, unknown>;
+	if (typeof toolResult.toolCallId !== 'string' || toolResult.toolCallId.trim() === '') {
+		throw new InvalidRequestError({ reason: 'Direct agent request "toolResult.toolCallId" must be a non-empty string.' });
+	}
+	if (typeof toolResult.name !== 'string' || toolResult.name.trim() === '') {
+		throw new InvalidRequestError({ reason: 'Direct agent request "toolResult.name" must be a non-empty string.' });
+	}
+	if (toolResult.isError !== undefined && typeof toolResult.isError !== 'boolean') {
+		throw new InvalidRequestError({ reason: 'Direct agent request "toolResult.isError" must be a boolean when provided.' });
+	}
+	if (toolResult.content !== undefined) parseDirectAgentToolResultContent(toolResult.content);
+	return {
+		toolCallId: toolResult.toolCallId,
+		name: toolResult.name,
+		result: toolResult.result,
+		content: toolResult.content as DirectAgentToolResultPayload['content'],
+		isError: toolResult.isError as boolean | undefined,
+	};
+}
+
+function parseDirectAgentToolResultContent(rawContent: unknown): void {
+	if (!Array.isArray(rawContent)) {
+		throw new InvalidRequestError({ reason: 'Direct agent request "toolResult.content" must be an array when provided.' });
+	}
+	rawContent.forEach((block, index) => {
+		if (!block || typeof block !== 'object' || Array.isArray(block)) {
+			throw new InvalidRequestError({ reason: `Direct agent request toolResult.content[${index}] must be a content object.` });
+		}
+		const content = block as Record<string, unknown>;
+		if (content.type === 'text') {
+			if (typeof content.text !== 'string') {
+				throw new InvalidRequestError({ reason: `Direct agent request toolResult.content[${index}].text must be a string.` });
+			}
+			return;
+		}
+		if (content.type === 'image') {
+			if (typeof content.data !== 'string' || typeof content.mimeType !== 'string') {
+				throw new InvalidRequestError({ reason: `Direct agent request toolResult.content[${index}] image content must include string data and mimeType.` });
+			}
+			return;
+		}
+		throw new InvalidRequestError({ reason: `Direct agent request toolResult.content[${index}].type must be "text" or "image".` });
 	});
 }
 

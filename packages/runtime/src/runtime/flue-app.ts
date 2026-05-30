@@ -401,7 +401,10 @@ function agentRouteSpec() {
 				'application/json': {
 					schema: {
 						type: 'object',
-						required: ['message'],
+						oneOf: [
+							{ required: ['message'] },
+							{ required: ['toolResult'] },
+						],
 						properties: {
 							message: { type: 'string' },
 							session: { type: 'string', minLength: 1, pattern: '.*\\S.*' },
@@ -416,6 +419,33 @@ function agentRouteSpec() {
 										parameters: { type: 'object', additionalProperties: true },
 										kind: { type: 'string', enum: ['client', 'deferred'] },
 									},
+								},
+							},
+							toolResult: {
+								type: 'object',
+								required: ['toolCallId', 'name'],
+								properties: {
+									toolCallId: { type: 'string', minLength: 1 },
+									name: { type: 'string', minLength: 1 },
+									result: { nullable: true },
+									content: {
+										type: 'array',
+										items: {
+											oneOf: [
+												{
+													type: 'object',
+													required: ['type', 'text'],
+													properties: { type: { type: 'string', enum: ['text'] }, text: { type: 'string' } },
+												},
+												{
+													type: 'object',
+													required: ['type', 'data', 'mimeType'],
+													properties: { type: { type: 'string', enum: ['image'] }, data: { type: 'string' }, mimeType: { type: 'string' } },
+												},
+											],
+										},
+									},
+									isError: { type: 'boolean' },
 								},
 							},
 						},

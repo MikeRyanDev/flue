@@ -1,3 +1,4 @@
+import { fauxAssistantMessage, fauxText, fauxToolCall, type Model, registerFauxProvider } from '@earendil-works/pi-ai';
 import { Hono } from 'hono';
 import { describe, expect, it } from 'vitest';
 import { createAgent } from '../src/agent-definition.ts';
@@ -12,7 +13,7 @@ import {
 	InMemoryRunStore,
 	InMemorySessionStore,
 } from '../src/internal.ts';
-import type { DirectAgentToolDeclaration, FlueHarness, FlueSession, SessionData, SessionEnv, SessionStore } from '../src/types.ts';
+import type { DirectAgentToolDeclaration, FlueEvent, FlueHarness, FlueSession, SessionData, SessionEnv, SessionStore } from '../src/types.ts';
 
 type PromptRecord = { session: string; message: string; tools?: DirectAgentToolDeclaration[] };
 
@@ -119,7 +120,10 @@ describe('direct attached agent delivery', () => {
 		expect(operation?.requestBody?.required).toBe(true);
 		expect(operation?.requestBody?.content?.['application/json']?.schema).toMatchObject({
 			type: 'object',
-			required: ['message'],
+			oneOf: [
+				{ required: ['message'] },
+				{ required: ['toolResult'] },
+			],
 			properties: {
 				message: { type: 'string' },
 				session: { type: 'string', minLength: 1, pattern: '.*\\S.*' },
@@ -135,6 +139,10 @@ describe('direct attached agent delivery', () => {
 							kind: { type: 'string', enum: ['client', 'deferred'] },
 						},
 					},
+				},
+				toolResult: {
+					type: 'object',
+					required: ['toolCallId', 'name'],
 				},
 			},
 		});
@@ -247,6 +255,119 @@ describe('direct attached agent delivery', () => {
 
 		expect(res.status).toBe(200);
 		expect(prompts).toEqual([{ session: 'case:123', message: 'hello', tools }]);
+	});
+
+	it('emits a pending event instead of executing client direct tools', async () => {
+		const provider = `faux-${crypto.randomUUID()}`;
+		const modelId = 'direct-tools';
+		const modelSpecifier = `${provider}/${modelId}`;
+		const registration = registerFauxProvider({ provider, models: [{ id: modelId }] });
+		registration.setResponses([
+			fauxAssistantMessage(fauxToolCall('lookup', { query: 'rain' }, { id: 'call_lookup' }), { stopReason: 'toolUse' }),
+		]);
+		const store = new InMemorySessionStore();
+		const model = registration.getModel(modelId);
+		if (!model) throw new Error('missing faux model');
+		const tools = [directLookupTool('client')];
+
+		try {
+			configureFlueRuntime({
+				target: 'node',
+				manifest: { agents: [{ name: 'assistant', transports: { http: true }, created: true }] },
+				handlers: { assistant: createDirectAgentHandler(createAgent(() => ({ model: modelSpecifier }))) },
+				createContext: createModelContext(store, modelSpecifier, model),
+			});
+
+			const app = new Hono();
+			app.route('/', flue());
+			const res = await app.fetch(new Request('http://localhost/agents/assistant/inst-1', {
+				method: 'POST',
+				headers: { 'content-type': 'application/json', accept: 'text/event-stream' },
+				body: JSON.stringify({ message: 'hello', session: 'case:123', tools }),
+			}));
+
+			expect(res.status).toBe(200);
+			const events = parseSseEvents(await res.text());
+			expect(events).toContainEqual(expect.objectContaining({
+				type: 'tool_call_pending',
+				toolName: 'lookup',
+				toolCallId: 'call_lookup',
+				args: { query: 'rain' },
+				status: 'pending',
+				kind: 'client',
+				instanceId: 'inst-1',
+				session: 'case:123',
+			}));
+			expect(events.some((event) => event.type === 'tool_call' && event.toolName === 'lookup')).toBe(false);
+			expect(registration.state.callCount).toBe(1);
+		} finally {
+			registration.unregister();
+		}
+	});
+
+	it('accepts structured direct tool results and resumes the same session', async () => {
+		const provider = `faux-${crypto.randomUUID()}`;
+		const modelId = 'direct-resume';
+		const modelSpecifier = `${provider}/${modelId}`;
+		const registration = registerFauxProvider({ provider, models: [{ id: modelId }] });
+		registration.setResponses([
+			fauxAssistantMessage(fauxToolCall('lookup', { query: 'rain' }, { id: 'call_lookup' }), { stopReason: 'toolUse' }),
+			(context) => {
+				const toolResult = context.messages.at(-1);
+				const result = toolResult?.role === 'toolResult' && typeof toolResult.details === 'object' && toolResult.details
+					? (toolResult.details as { result?: { forecast?: string } }).result
+					: undefined;
+				return fauxAssistantMessage(fauxText(`resumed:${result?.forecast ?? 'missing'}`));
+			},
+		]);
+		const store = new InMemorySessionStore();
+		const model = registration.getModel(modelId);
+		if (!model) throw new Error('missing faux model');
+		const tools = [directLookupTool('deferred')];
+
+		try {
+			configureFlueRuntime({
+				target: 'node',
+				manifest: { agents: [{ name: 'assistant', transports: { http: true }, created: true }] },
+				handlers: { assistant: createDirectAgentHandler(createAgent(() => ({ model: modelSpecifier }))) },
+				createContext: createModelContext(store, modelSpecifier, model),
+			});
+
+			const app = new Hono();
+			app.route('/', flue());
+			const first = await app.fetch(new Request('http://localhost/agents/assistant/inst-1', {
+				method: 'POST',
+				headers: { 'content-type': 'application/json' },
+				body: JSON.stringify({ message: 'hello', session: 'case:123', tools }),
+			}));
+			expect(first.status).toBe(200);
+
+			const resumed = await app.fetch(new Request('http://localhost/agents/assistant/inst-1', {
+				method: 'POST',
+				headers: { 'content-type': 'application/json' },
+				body: JSON.stringify({
+					session: 'case:123',
+					tools,
+					toolResult: {
+						toolCallId: 'call_lookup',
+						name: 'lookup',
+						result: { forecast: 'rain' },
+					},
+				}),
+			}));
+
+			expect(resumed.status).toBe(200);
+			expect((await resumed.json()) as unknown).toEqual({
+				result: {
+					text: 'resumed:rain',
+					usage: expect.any(Object),
+					model: { provider, id: modelId },
+				},
+			});
+			expect(registration.state.callCount).toBe(2);
+		} finally {
+			registration.unregister();
+		}
 	});
 
 	it('streams structured correlated errors for failed attached prompts', async () => {
@@ -425,6 +546,47 @@ function createTestContext(id: string, runId: string | undefined, payload: unkno
 		createDefaultEnv: async () => ({}) as never,
 		defaultStore: new InMemorySessionStore(),
 	});
+}
+
+function createModelContext(store: InMemorySessionStore, modelSpecifier: string, model: Model<any>) {
+	return (id: string, runId: string | undefined, payload: unknown, req: Request) =>
+		createFlueContext({
+			id,
+			runId,
+			payload,
+			env: {},
+			req,
+			agentConfig: {
+				systemPrompt: '',
+				skills: {},
+				model: undefined,
+				resolveModel: (requested) => requested === modelSpecifier ? model : undefined,
+			},
+			createDefaultEnv: async () => fakeEnv(),
+			defaultStore: store,
+		});
+}
+
+function directLookupTool(kind: 'client' | 'deferred'): DirectAgentToolDeclaration {
+	return {
+		name: 'lookup',
+		description: 'Look up client-visible data.',
+		parameters: {
+			type: 'object',
+			properties: { query: { type: 'string' } },
+			required: ['query'],
+		},
+		kind,
+	};
+}
+
+function parseSseEvents(stream: string): FlueEvent[] {
+	return stream
+		.split('\n\n')
+		.flatMap((frame) => {
+			const data = frame.split('\n').find((line) => line.startsWith('data: '));
+			return data ? [JSON.parse(data.slice('data: '.length)) as FlueEvent] : [];
+		});
 }
 
 function fakeEnv(): SessionEnv {

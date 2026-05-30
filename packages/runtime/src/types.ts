@@ -25,23 +25,49 @@ export interface DispatchReceipt {
 	acceptedAt: string;
 }
 
-export interface DirectAgentPayload {
+export type DirectAgentPayload = DirectAgentMessagePayload | DirectAgentToolResultResumePayload;
+
+export interface DirectAgentMessagePayload {
 	message: string;
 	session?: string;
 	tools?: DirectAgentToolDeclaration[];
+	toolResult?: never;
+}
+
+export interface DirectAgentToolResultResumePayload {
+	session?: string;
+	tools?: DirectAgentToolDeclaration[];
+	toolResult: DirectAgentToolResultPayload;
+	message?: never;
 }
 
 /**
  * JSON-serializable tool declaration for a single direct-agent interaction.
  *
  * These declarations expose caller-scoped tools to the model for the prompt.
- * They do not provide durable browser/client resume semantics by themselves.
+ * Client/deferred tools are not executed by the server; selected calls are
+ * surfaced to the attached caller and may be resumed with a structured
+ * `toolResult` payload in the same session.
  */
 export interface DirectAgentToolDeclaration {
 	name: string;
 	description: string;
 	parameters: Record<string, unknown>;
-	kind?: 'client' | 'deferred';
+	kind?: DirectAgentToolKind;
+}
+
+export type DirectAgentToolKind = 'client' | 'deferred';
+
+export type DirectAgentToolResultContent =
+	| { type: 'text'; text: string }
+	| { type: 'image'; data: string; mimeType: string };
+
+export interface DirectAgentToolResultPayload {
+	toolCallId: string;
+	name: string;
+	result?: unknown;
+	content?: DirectAgentToolResultContent[];
+	isError?: boolean;
 }
 
 export interface FluePublicError {
@@ -1065,6 +1091,14 @@ export type FlueEvent = (
 	| { type: 'thinking_delta'; delta: string }
 	| { type: 'thinking_end'; content: string }
 	| { type: 'tool_start'; toolName: string; toolCallId: string; args?: any }
+	| {
+			type: 'tool_call_pending';
+			toolName: string;
+			toolCallId: string;
+			args: unknown;
+			status: 'pending';
+			kind: DirectAgentToolKind;
+	  }
 	| {
 			type: 'tool_call';
 			toolName: string;

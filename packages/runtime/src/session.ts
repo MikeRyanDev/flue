@@ -54,6 +54,9 @@ import type {
 	CompactionEntry,
 	DirectAgentPayload,
 	DirectAgentToolDeclaration,
+	DirectAgentToolKind,
+	DirectAgentToolResultPayload,
+	DirectAgentToolResultResumePayload,
 	DispatchMessageMetadata,
 	FlueEvent,
 	FlueEventCallback,
@@ -184,6 +187,7 @@ interface CallOverrides {
 	 * inject `finish` and `give_up`.
 	 */
 	extraTools?: AgentTool<any>[];
+	directTools?: AgentTool<any>[];
 	activePackagedSkills?: Record<string, PackagedSkillDirectory>;
 }
 
@@ -209,21 +213,39 @@ function resolveResultOption(
 	return options.schema;
 }
 
-function createDirectAgentTools(
-	declarations: DirectAgentToolDeclaration[] | undefined,
-): ToolDefinition[] | undefined {
-	if (declarations === undefined) return undefined;
-	return declarations.map((tool) => ({
-		name: tool.name,
-		description: tool.description,
-		parameters: tool.parameters,
-		async execute() {
-			throw new Error(
-				`[flue] Direct agent tool "${tool.name}" is declaration-only. ` +
-					'Client/deferred tool execution and resume is not implemented for direct-agent payload tools yet.',
-			);
-		},
-	}));
+const DIRECT_TOOL_PENDING_DETAIL_KEY = '__flueDirectToolPending';
+
+interface PendingDirectToolDetails {
+	[DIRECT_TOOL_PENDING_DETAIL_KEY]: true;
+	kind: DirectAgentToolKind;
+}
+
+function isPendingDirectToolResult(result: unknown): result is AgentToolResult<PendingDirectToolDetails> {
+	if (!result || typeof result !== 'object') return false;
+	const details = (result as { details?: unknown }).details;
+	return !!details
+		&& typeof details === 'object'
+		&& (details as Record<string, unknown>)[DIRECT_TOOL_PENDING_DETAIL_KEY] === true;
+}
+
+function isPendingDirectToolResultMessage(message: AgentMessage): message is ToolResultMessage<PendingDirectToolDetails> {
+	return message.role === 'toolResult' && isPendingDirectToolResult({ details: message.details, content: message.content });
+}
+
+function createDirectToolResultMessage(input: DirectAgentToolResultPayload): ToolResultMessage {
+	const content = input.content ?? [{
+		type: 'text' as const,
+		text: input.result === undefined ? '(tool completed with no result)' : stableStringify(input.result),
+	}];
+	return {
+		role: 'toolResult',
+		toolCallId: input.toolCallId,
+		toolName: input.name,
+		content,
+		details: { result: input.result },
+		isError: input.isError ?? false,
+		timestamp: Date.now(),
+	};
 }
 
 interface InternalTaskOptions<S extends v.GenericSchema | undefined> extends TaskOptions<S> {
@@ -562,6 +584,7 @@ export class Session implements FlueSession {
 	private activeOperation: OperationKind | undefined;
 	private activeOperationId: string | undefined;
 	private toolStartTimes = new Map<string, number>();
+	private activeDirectToolNames = new Set<string>();
 	private turnStartTime: number | undefined;
 	private activeTurnId: string | undefined;
 	private activeTasks = new Set<Session>();
@@ -681,14 +704,17 @@ export class Session implements FlueSession {
 					this.emit({ type: 'message_end', message: event.message });
 					break;
 				case 'tool_execution_start':
+					if (this.activeDirectToolNames.has(event.toolName)) break;
 					this.toolStartTimes.set(event.toolCallId, Date.now());
 					this.emit({ type: 'tool_execution_start', toolName: event.toolName, toolCallId: event.toolCallId, args: event.args });
 					this.emit({ type: 'tool_start', toolName: event.toolName, toolCallId: event.toolCallId, args: event.args });
 					break;
 				case 'tool_execution_update':
+					if (this.activeDirectToolNames.has(event.toolName)) break;
 					this.emit({ type: 'tool_execution_update', toolName: event.toolName, toolCallId: event.toolCallId, args: event.args, partialResult: event.partialResult });
 					break;
 				case 'tool_execution_end':
+					if (isPendingDirectToolResult(event.result)) break;
 					this.emit({ type: 'tool_execution_end', toolName: event.toolName, toolCallId: event.toolCallId, result: event.result, isError: event.isError });
 					this.emit({
 						type: 'tool_call',
@@ -786,19 +812,56 @@ export class Session implements FlueSession {
 
 	processDirectInput(input: DirectAgentPayload): CallHandle<PromptResponse> {
 		return createCallHandle(undefined, (signal) =>
-			this.runOperation('prompt', signal, () => this.runPromptCall({
-				promptText: input.message,
-				schema: undefined,
-				tools: createDirectAgentTools(input.tools),
+			this.runOperation('prompt', signal, () => {
+				if ('toolResult' in input && input.toolResult) return this.runDirectToolResultResume(input);
+				const directTools = this.createDirectAgentTools(input.tools);
+				return this.withActiveDirectTools(directTools, () => this.runPromptCall({
+					promptText: input.message,
+					schema: undefined,
+					tools: undefined,
+					directTools,
+					model: undefined,
+					thinkingLevel: undefined,
+					images: undefined,
+					source: 'prompt',
+					errorLabel: 'prompt',
+					callSite: 'this direct input',
+					signal,
+				}) as Promise<PromptResponse>);
+			}),
+		);
+	}
+
+	private async runDirectToolResultResume(input: DirectAgentToolResultResumePayload): Promise<PromptResponse> {
+		const directTools = this.createDirectAgentTools(input.tools);
+		return this.withActiveDirectTools(directTools, () => this.withCallOverrides(
+			{
+				tools: [],
+				directTools,
 				model: undefined,
 				thinkingLevel: undefined,
-				images: undefined,
-				source: 'prompt',
-				errorLabel: 'prompt',
-				callSite: 'this direct input',
-				signal,
-			}) as Promise<PromptResponse>),
-		);
+				callSite: 'this direct tool result resume',
+			},
+			async ({ resolvedModel }) => {
+				this.assertPendingDirectToolCall(input.toolResult);
+				const beforeLeafId = this.history.getLeafId();
+				const toolResultMessage = createDirectToolResultMessage(input.toolResult);
+				this.history.appendMessage(toolResultMessage, 'prompt');
+				this.harness.state.messages = this.history.buildContext();
+				await this.save();
+				const beforeLength = this.harness.state.messages.length;
+				await this.harness.continue();
+				await this.harness.waitForIdle();
+				await this.syncHarnessMessagesSince(beforeLength, 'prompt');
+				await this.checkLatestAssistantForCompaction();
+				this.throwIfError('prompt');
+				return {
+					text: this.getAssistantText(),
+					usage: this.aggregateUsageSince(beforeLeafId),
+					model: { provider: resolvedModel.provider, id: resolvedModel.id },
+				};
+			},
+		));
 	}
 
 	processDispatchInput(input: DispatchInput): CallHandle<PromptResponse> {
@@ -1046,6 +1109,65 @@ export class Session implements FlueSession {
 
 	// ─── Custom Tools ───────────────────────────────────────────────────────
 
+	private createDirectAgentTools(
+		declarations: DirectAgentToolDeclaration[] | undefined,
+	): AgentTool<any>[] | undefined {
+		if (declarations === undefined) return undefined;
+		return declarations.map((tool) => {
+			const kind = tool.kind ?? 'client';
+			return {
+				name: tool.name,
+				label: tool.name,
+				description: tool.description,
+				parameters: tool.parameters as any,
+				execute: async (toolCallId: string, args: unknown) => {
+					this.emit({
+						type: 'tool_call_pending',
+						toolName: tool.name,
+						toolCallId,
+						args,
+						status: 'pending',
+						kind,
+					});
+					return {
+						content: [{ type: 'text' as const, text: `Direct agent tool "${tool.name}" is pending ${kind} execution.` }],
+						details: { [DIRECT_TOOL_PENDING_DETAIL_KEY]: true, kind },
+						terminate: true,
+					};
+				},
+			};
+		});
+	}
+
+	private async withActiveDirectTools<T>(directTools: AgentTool<any>[] | undefined, fn: () => Promise<T>): Promise<T> {
+		if (!directTools || directTools.length === 0) return fn();
+		for (const tool of directTools) this.activeDirectToolNames.add(tool.name);
+		try {
+			return await fn();
+		} finally {
+			for (const tool of directTools) this.activeDirectToolNames.delete(tool.name);
+		}
+	}
+
+	private assertPendingDirectToolCall(input: DirectAgentToolResultPayload): void {
+		let sawToolCall = false;
+		for (const entry of this.history.getActivePath()) {
+			if (entry.type !== 'message') continue;
+			const message = entry.message;
+			if (message.role === 'assistant') {
+				sawToolCall ||= message.content.some((content) =>
+					content.type === 'toolCall' && content.id === input.toolCallId && content.name === input.name,
+				);
+			}
+			if (message.role === 'toolResult' && message.toolCallId === input.toolCallId) {
+				throw new Error(`[flue] Direct tool call "${input.toolCallId}" already has a tool result in this session.`);
+			}
+		}
+		if (!sawToolCall) {
+			throw new Error(`[flue] Direct tool result "${input.toolCallId}" does not match a pending tool call in this session.`);
+		}
+	}
+
 	private createCustomTools(
 		tools: ToolDefinition[],
 		builtinTools: AgentTool<any>[],
@@ -1091,6 +1213,28 @@ export class Session implements FlueSession {
 				);
 			}
 			names.add(toolDef.name);
+		}
+	}
+
+	private validateDirectToolNames(
+		directTools: AgentTool<any>[],
+		builtinTools: AgentTool<any>[],
+		customTools: AgentTool<any>[],
+	): void {
+		if (directTools.length === 0) return;
+		const reserved = new Set<string>([
+			...builtinTools.map((tool) => tool.name),
+			...customTools.map((tool) => tool.name),
+		]);
+		const names = new Set<string>();
+		for (const tool of directTools) {
+			if (reserved.has(tool.name)) {
+				throw new Error(`[flue] Direct agent tool "${tool.name}" conflicts with a server-executed tool.`);
+			}
+			if (names.has(tool.name)) {
+				throw new Error(`[flue] Duplicate direct agent tool name "${tool.name}". Tool names must be unique.`);
+			}
+			names.add(tool.name);
 		}
 	}
 
@@ -1182,9 +1326,12 @@ export class Session implements FlueSession {
 			[...this.agentTools, ...options.tools],
 			builtinTools,
 		);
+		const directTools = options.directTools ?? [];
+		this.validateDirectToolNames(directTools, builtinTools, customTools);
 		this.harness.state.tools = [
 			...builtinTools,
 			...customTools,
+			...directTools,
 			...(options.extraTools ?? []),
 		];
 		try {
@@ -1541,10 +1688,15 @@ export class Session implements FlueSession {
 		source: MessageSource,
 		firstDispatch?: DispatchMessageMetadata,
 	): Promise<void> {
-		const messages = this.harness.state.messages.slice(index) as AgentMessage[];
-		if (messages.length === 0) return;
+		const rawMessages = this.harness.state.messages.slice(index) as AgentMessage[];
+		const messages = rawMessages.filter((message) => !isPendingDirectToolResultMessage(message));
+		if (messages.length === 0) {
+			if (rawMessages.length > 0) this.harness.state.messages = this.history.buildContext();
+			return;
+		}
 		this.history.appendMessages(messages, source, firstDispatch);
 		await this.save();
+		if (messages.length !== rawMessages.length) this.harness.state.messages = this.history.buildContext();
 	}
 
 	private async save(): Promise<void> {
@@ -1917,6 +2069,7 @@ export class Session implements FlueSession {
 		promptText: string;
 		schema: v.GenericSchema | undefined;
 		tools: ToolDefinition[] | undefined;
+		directTools?: AgentTool<any>[];
 		model: string | undefined;
 		thinkingLevel: ThinkingLevel | undefined;
 		images: ImageContent[] | undefined;
@@ -1935,6 +2088,7 @@ export class Session implements FlueSession {
 		return this.withCallOverrides(
 			{
 				tools: args.tools ?? [],
+				directTools: args.directTools,
 				model: args.model,
 				thinkingLevel: args.thinkingLevel,
 				callSite: args.callSite,

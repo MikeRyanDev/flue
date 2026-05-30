@@ -38,19 +38,45 @@ export interface AgentManifestEntry {
 }
 
 /** Payload for a direct interaction with a persistent agent instance. */
-export interface DirectAgentPayload {
+export type DirectAgentPayload = DirectAgentMessagePayload | DirectAgentToolResultResumePayload;
+
+export interface DirectAgentMessagePayload {
 	message: string;
 	/** Session name. Defaults to `default`. */
 	session?: string;
 	/** JSON-serializable tools scoped to this prompt. */
 	tools?: DirectAgentToolDeclaration[];
+	toolResult?: never;
+}
+
+export interface DirectAgentToolResultResumePayload {
+	/** Session name. Defaults to `default`. */
+	session?: string;
+	/** JSON-serializable tools scoped to the resumed continuation. */
+	tools?: DirectAgentToolDeclaration[];
+	toolResult: DirectAgentToolResultPayload;
+	message?: never;
 }
 
 export interface DirectAgentToolDeclaration {
 	name: string;
 	description: string;
 	parameters: Record<string, unknown>;
-	kind?: 'client' | 'deferred';
+	kind?: DirectAgentToolKind;
+}
+
+export type DirectAgentToolKind = 'client' | 'deferred';
+
+export type DirectAgentToolResultContent =
+	| { type: 'text'; text: string }
+	| { type: 'image'; data: string; mimeType: string };
+
+export interface DirectAgentToolResultPayload {
+	toolCallId: string;
+	name: string;
+	result?: unknown;
+	content?: DirectAgentToolResultContent[];
+	isError?: boolean;
 }
 
 /** Cursor-paginated list response. */
@@ -290,6 +316,7 @@ export type FlueEvent = (
 	| { type: 'thinking_delta'; delta: string }
 	| { type: 'thinking_end'; content: string }
 	| { type: 'tool_start'; toolName: string; toolCallId: string; args?: unknown }
+	| { type: 'tool_call_pending'; toolName: string; toolCallId: string; args: unknown; status: 'pending'; kind: DirectAgentToolKind }
 	| { type: 'tool_call'; toolName: string; toolCallId: string; isError: boolean; result?: unknown; durationMs: number }
 	| { type: 'turn'; turnId: string; purpose: LlmTurnPurpose; durationMs: number; model?: string; provider?: string; api?: string; output?: LlmAssistantMessage; usage?: PromptUsage; stopReason?: string; isError: boolean; error?: unknown }
 	| { type: 'task_start'; taskId: string; prompt: string; agent?: string; cwd?: string }

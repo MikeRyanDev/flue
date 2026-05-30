@@ -28,6 +28,36 @@ describe('createFlueClient', () => {
 		expect(await seen[0]?.json()).toEqual({ message: 'Hello', session: 'chat', tools });
 	});
 
+	it('preserves structured direct tool result resume payloads', async () => {
+		const seen: Request[] = [];
+		const client = createFlueClient({
+			baseUrl: 'https://flue.test',
+			fetch: async (input, init) => {
+				seen.push(new Request(input, init));
+				return Response.json({ result: { ok: true } });
+			},
+		});
+		const payload = {
+			session: 'chat',
+			tools: [{
+				name: 'lookup',
+				description: 'Look up client-visible data.',
+				parameters: { type: 'object' },
+				kind: 'deferred' as const,
+			}],
+			toolResult: {
+				toolCallId: 'call_1',
+				name: 'lookup',
+				result: { value: 42 },
+				isError: false,
+			},
+		};
+
+		await expect(client.agents.invoke('hello', 'inst-1', { mode: 'sync', payload })).resolves.toEqual({ result: { ok: true } });
+
+		expect(await seen[0]?.json()).toEqual(payload);
+	});
+
 	it('streams attached agent events without workflow identity', async () => {
 		const client = createFlueClient({
 			baseUrl: 'https://flue.test',
@@ -68,6 +98,32 @@ describe('createFlueClient', () => {
 		expect(events).toEqual([request, turn]);
 		expect(events[0]?.type === 'turn_request' && events[0].input.messages[0]).toEqual(userMessage);
 		expect(events[1]?.type === 'turn' && events[1].output).toEqual(output);
+	});
+
+	it('streams pending direct tool call events', async () => {
+		const pending: AttachedAgentEvent = {
+			type: 'tool_call_pending',
+			instanceId: 'inst-1',
+			session: 'chat',
+			toolCallId: 'call_1',
+			toolName: 'lookup',
+			args: { query: 'hello' },
+			status: 'pending',
+			kind: 'client',
+		};
+		const client = createFlueClient({
+			baseUrl: 'https://flue.test',
+			fetch: async () => new Response(sse(`event: tool_call_pending\ndata: ${JSON.stringify(pending)}\n\n`), {
+				headers: { 'content-type': 'text/event-stream' },
+			}),
+		});
+
+		const events: AttachedAgentEvent[] = [];
+		for await (const event of client.agents.invoke('hello', 'inst-1', { mode: 'stream', payload: { message: 'Hello', session: 'chat' } })) {
+			events.push(event);
+		}
+
+		expect(events).toEqual([pending]);
 	});
 
 	it('rejects invalid attached agent stream events and stream errors', async () => {
